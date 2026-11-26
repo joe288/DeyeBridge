@@ -2,6 +2,8 @@
 #include "../../include/Config.h"
 #include "../util/Logging.h"
 #include "../core/ValueFormat.h"
+#include <new>
+#include <stdarg.h>
 
 namespace DeyeBridge
 {
@@ -55,6 +57,87 @@ namespace DeyeBridge
             }
         }
         return true;
+    }
+
+    static bool AppendJson(char *out, size_t size, size_t &used, const char *format, ...)
+    {
+        if (used >= size)
+        {
+            return false;
+        }
+        va_list args;
+        va_start(args, format);
+        const int written = vsnprintf(out + used, size - used, format, args);
+        va_end(args);
+        if (written < 0 || static_cast<size_t>(written) >= size - used)
+        {
+            return false;
+        }
+        used += static_cast<size_t>(written);
+        return true;
+    }
+
+    static bool AppendJsonString(char *out, size_t size, size_t &used, const char *value)
+    {
+        if (!AppendJson(out, size, used, "\""))
+        {
+            return false;
+        }
+        for (const unsigned char *p = reinterpret_cast<const unsigned char *>(value); *p; ++p)
+        {
+            switch (*p)
+            {
+            case '"': if (!AppendJson(out, size, used, "\\\"")) return false; break;
+            case '\\': if (!AppendJson(out, size, used, "\\\\")) return false; break;
+            case '\b': if (!AppendJson(out, size, used, "\\b")) return false; break;
+            case '\f': if (!AppendJson(out, size, used, "\\f")) return false; break;
+            case '\n': if (!AppendJson(out, size, used, "\\n")) return false; break;
+            case '\r': if (!AppendJson(out, size, used, "\\r")) return false; break;
+            case '\t': if (!AppendJson(out, size, used, "\\t")) return false; break;
+            default:
+                if (*p < 0x20)
+                {
+                    if (!AppendJson(out, size, used, "\\u%04x", *p)) return false;
+                }
+                else if (!AppendJson(out, size, used, "%c", *p))
+                {
+                    return false;
+                }
+                break;
+            }
+        }
+        return AppendJson(out, size, used, "\"");
+    }
+
+    static bool HasPinConflict(const Settings &settings)
+    {
+        const int pins[] = {settings.dalyRxPin, settings.dalyTxPin,
+                            settings.dalyDePin, settings.dalyRePin};
+        for (size_t i = 0; i < sizeof(pins) / sizeof(pins[0]); ++i)
+        {
+            if (pins[i] < 0)
+            {
+                continue;
+            }
+            if (pins[i] == settings.rtuRxPin || pins[i] == settings.rtuTxPin ||
+                (settings.rtuDePin > 0 && pins[i] == settings.rtuDePin))
+            {
+                return true;
+            }
+            for (size_t j = i + 1; j < sizeof(pins) / sizeof(pins[0]); ++j)
+            {
+                if (pins[i] != pins[j])
+                {
+                    continue;
+                }
+                const bool sharedDirectionPins = (i == 2 && j == 3);
+                if (!sharedDirectionPins)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     void MqttClient::Init(WiFiClient &wifi, RegisterCache *cache, WriteQueue *queue,
@@ -130,6 +213,7 @@ namespace DeyeBridge
         });
 
         mNextReconnectMs = 0;
+        ConfigureDaly(settings);
     }
 
     void MqttClient::Topic(char *out, size_t size, const char *suffix) const
@@ -177,6 +261,8 @@ namespace DeyeBridge
 
     void MqttClient::ProcessEvents()
     {
+        ProcessDaly();
+
         if (mVictronConfigured)
         {
             mVictron.loop();
@@ -213,6 +299,138 @@ namespace DeyeBridge
             mNextPublishMs = now + mSettings->publishIntervalMs;
             PublishValues();
         }
+    }
+
+    void MqttClient::ConfigureDaly(const Settings &settings)
+    {
+        const bool hasRx = settings.dalyRxPin >= 0;
+        const bool hasTx = settings.dalyTxPin >= 0;
+        if (!hasRx && !hasTx && settings.dalyDePin < 0 && settings.dalyRePin < 0)
+        {
+            return;
+        }
+        if (!hasRx || !hasTx || (settings.dalyDePin >= 0) != (settings.dalyRePin >= 0))
+        {
+            Log::warn("Daly: configure both RX/TX pins and either both or neither DE/RE pins");
+            return;
+        }
+        if (HasPinConflict(settings))
+        {
+            Log::error("Daly: configured pins conflict with each other or the Deye RTU pins");
+            return;
+        }
+
+        mDaly = new (std::nothrow) DalyBms(settings.dalyRxPin, settings.dalyTxPin,
+                                          settings.dalyDePin, settings.dalyRePin);
+        if (!mDaly)
+        {
+            Log::error("Daly: failed to allocate BMS driver");
+            return;
+        }
+        mDaly->callback([this]() { CaptureDalyState(); });
+        if (!mDaly->Init())
+        {
+            Log::error("Daly: serial initialization failed");
+            delete mDaly;
+            mDaly = nullptr;
+            return;
+        }
+        mDaly->get = {};
+        mDaly->get.chargeDischargeStatus = "offline";
+        mDalyConfigured = true;
+        Log::info("Daly: RS485 monitoring enabled (RX %d, TX %d, DE %d, RE %d)",
+                  settings.dalyRxPin, settings.dalyTxPin,
+                  settings.dalyDePin, settings.dalyRePin);
+    }
+
+    void MqttClient::ProcessDaly()
+    {
+        if (!mDalyConfigured || !mDaly)
+        {
+            return;
+        }
+
+        const uint32_t now = millis();
+        if (static_cast<int32_t>(now - mNextDalyRequestMs) < 0)
+        {
+            return;
+        }
+        mNextDalyRequestMs = now + Config::DalyPollIntervalMs;
+        mDaly->loop();
+    }
+
+    void MqttClient::CaptureDalyState()
+    {
+        if (!mDalyConfigured || !mDaly)
+        {
+            return;
+        }
+
+        mDalyDataReady = false;
+        const auto &bms = mDaly->get;
+        const unsigned int cellCount = bms.numberOfCells > 48 ? 48 : bms.numberOfCells;
+        const unsigned int tempCount = bms.numOfTempSensors > 16 ? 16 : bms.numOfTempSensors;
+        size_t used = 0;
+        mDalyPayload[0] = '\0';
+
+        if (!AppendJson(mDalyPayload, sizeof(mDalyPayload), used,
+                       "{\"connectionState\":%s,\"packVoltage\":%.2f,"
+                       "\"packCurrent\":%.2f,\"power\":%.1f,\"packSOC\":%.1f,"
+                       "\"resCapacityAh\":%.1f,\"maxCellVoltage\":%.3f,"
+                       "\"maxCellNumber\":%d,\"minCellVoltage\":%.3f,"
+                       "\"minCellNumber\":%d,\"cellDiff\":%d,\"tempAverage\":%d,"
+                       "\"chargeDischargeStatus\":",
+                       bms.connectionState ? "true" : "false",
+                       bms.packVoltage, bms.packCurrent, bms.packVoltage * bms.packCurrent,
+                       bms.packSOC, bms.resCapacityAh, bms.maxCellmV / 1000.0f,
+                       bms.maxCellVNum, bms.minCellmV / 1000.0f, bms.minCellVNum,
+                       bms.cellDiff, bms.tempAverage) ||
+            !AppendJsonString(mDalyPayload, sizeof(mDalyPayload), used,
+                              bms.chargeDischargeStatus ? bms.chargeDischargeStatus : "Unknown") ||
+            !AppendJson(mDalyPayload, sizeof(mDalyPayload), used,
+                       ",\"chargeFetState\":%s,\"disChargeFetState\":%s,"
+                       "\"chargeState\":%s,\"loadState\":%s,\"cellBalanceActive\":%s,"
+                       "\"bmsHeartBeat\":%d,\"bmsCycles\":%d,\"numberOfCells\":%u,"
+                       "\"numOfTempSensors\":%u,\"failureCodes\":",
+                       bms.chargeFetState ? "true" : "false",
+                       bms.disChargeFetState ? "true" : "false",
+                       bms.chargeState ? "true" : "false",
+                       bms.loadState ? "true" : "false",
+                       bms.cellBalanceActive ? "true" : "false",
+                       bms.bmsHeartBeat, bms.bmsCycles, cellCount, tempCount) ||
+            !AppendJsonString(mDalyPayload, sizeof(mDalyPayload), used,
+                              mDaly->failCodeArr.c_str()))
+        {
+            Log::warn("Daly: MQTT state exceeds the configured packet buffer");
+            return;
+        }
+
+        for (unsigned int i = 0; i < cellCount; ++i)
+        {
+            if (!AppendJson(mDalyPayload, sizeof(mDalyPayload), used,
+                            ",\"cell_voltage_%u\":%.3f,\"cell_balance_%u\":%s",
+                            i + 1, bms.cellVmV[i] / 1000.0f, i + 1,
+                            bms.cellBalanceState[i] ? "true" : "false"))
+            {
+                Log::warn("Daly: cell data exceeds the configured MQTT packet buffer");
+                return;
+            }
+        }
+        for (unsigned int i = 0; i < tempCount; ++i)
+        {
+            if (!AppendJson(mDalyPayload, sizeof(mDalyPayload), used,
+                            ",\"cell_temperature_%u\":%d", i + 1, bms.cellTemperature[i]))
+            {
+                Log::warn("Daly: temperature data exceeds the configured MQTT packet buffer");
+                return;
+            }
+        }
+        if (!AppendJson(mDalyPayload, sizeof(mDalyPayload), used, "}"))
+        {
+            Log::warn("Daly: MQTT state exceeds the configured packet buffer");
+            return;
+        }
+        mDalyDataReady = true;
     }
 
     void MqttClient::AdvertiseDiscovery()
@@ -377,6 +595,7 @@ namespace DeyeBridge
         }
 
         AdvertiseVictronDiscovery();
+        AdvertiseDalyDiscovery();
 
         Log::info("MQTT: Home Assistant discovery published (%u sensors, %u binaries, %u controls)",
                   static_cast<unsigned>(DeyeRegisters::kSensorCount + 2 + DeyeRegisters::kTimeSlotCount),
@@ -519,6 +738,7 @@ namespace DeyeBridge
         SendIfConnected(topic, json, false);
 
         PublishVictronValues();
+        PublishDalyValues();
     }
 
     void MqttClient::VictronDataCallback(const VictronDevice *device)
@@ -734,6 +954,218 @@ namespace DeyeBridge
             sample.panelPower, chargeState, static_cast<unsigned>(sample.yieldToday),
             static_cast<double>(mVictronEnergy.totalYieldWh) / 1000.0);
         SendIfConnected(topic, payload, true);
+    }
+
+    void MqttClient::AdvertiseDalyDiscovery()
+    {
+        if (!mDalyConfigured || !mDaly)
+        {
+            return;
+        }
+
+        struct Entity
+        {
+            const char *key;
+            const char *name;
+            const char *unit;
+            const char *deviceClass;
+            const char *stateClass;
+            const char *valueTemplate;
+            const char *entityCategory;
+        };
+        static const Entity sensors[] = {
+            {"pack_voltage", "Pack Voltage", "V", "voltage", "measurement", "{{ value_json.packVoltage }}", nullptr},
+            {"pack_current", "Pack Current", "A", "current", "measurement", "{{ value_json.packCurrent }}", nullptr},
+            {"power", "Power", "W", "power", "measurement", "{{ value_json.power }}", nullptr},
+            {"soc", "State of Charge", "%", "battery", "measurement", "{{ value_json.packSOC }}", nullptr},
+            {"remaining_capacity", "Remaining Capacity", "Ah", nullptr, "measurement", "{{ value_json.resCapacityAh }}", nullptr},
+            {"max_cell_voltage", "Maximum Cell Voltage", "V", "voltage", "measurement", "{{ value_json.maxCellVoltage }}", nullptr},
+            {"min_cell_voltage", "Minimum Cell Voltage", "V", "voltage", "measurement", "{{ value_json.minCellVoltage }}", nullptr},
+            {"cell_voltage_difference", "Cell Voltage Difference", "mV", nullptr, "measurement", "{{ value_json.cellDiff }}", nullptr},
+            {"max_cell_number", "Maximum Cell Number", nullptr, nullptr, nullptr, "{{ value_json.maxCellNumber }}", "diagnostic"},
+            {"min_cell_number", "Minimum Cell Number", nullptr, nullptr, nullptr, "{{ value_json.minCellNumber }}", "diagnostic"},
+            {"temperature", "Temperature", "\xC2\xB0" "C", "temperature", "measurement", "{{ value_json.tempAverage }}", nullptr},
+            {"cycles", "Cycles", nullptr, nullptr, "total_increasing", "{{ value_json.bmsCycles }}", nullptr},
+            {"cell_count", "Cell Count", nullptr, nullptr, nullptr, "{{ value_json.numberOfCells }}", "diagnostic"},
+            {"temperature_sensor_count", "Temperature Sensor Count", nullptr, nullptr, nullptr, "{{ value_json.numOfTempSensors }}", "diagnostic"},
+            {"heartbeat", "BMS Heartbeat", nullptr, nullptr, nullptr, "{{ value_json.bmsHeartBeat }}", "diagnostic"},
+            {"charge_discharge_status", "Charge / Discharge Status", nullptr, nullptr, nullptr, "{{ value_json.chargeDischargeStatus }}", "diagnostic"},
+            {"failure_codes", "Failure Codes", nullptr, nullptr, nullptr, "{{ value_json.failureCodes }}", "diagnostic"},
+        };
+        static const Entity binarySensors[] = {
+            {"connected", "Connected", nullptr, nullptr, nullptr, "connectionState", "diagnostic"},
+            {"charge_fet", "Charge FET", nullptr, nullptr, nullptr, "chargeFetState", nullptr},
+            {"discharge_fet", "Discharge FET", nullptr, nullptr, nullptr, "disChargeFetState", nullptr},
+            {"charging", "Charging", nullptr, nullptr, nullptr, "chargeState", nullptr},
+            {"load", "Load", nullptr, nullptr, nullptr, "loadState", nullptr},
+            {"cell_balancing", "Cell Balancing", nullptr, nullptr, nullptr, "cellBalanceActive", nullptr},
+        };
+
+        char stateTopic[80];
+        snprintf(stateTopic, sizeof(stateTopic), "%sbms", mBase);
+        char topic[128];
+        char payload[700];
+        for (size_t i = 0; i < sizeof(sensors) / sizeof(sensors[0]); ++i)
+        {
+            const Entity &e = sensors[i];
+            int n = snprintf(payload, sizeof(payload),
+                "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
+                "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
+                "\"value_template\":\"%s\",",
+                e.name, e.key, stateTopic, mBase, e.valueTemplate);
+            if (e.unit)
+            {
+                n += snprintf(payload + n, sizeof(payload) - n,
+                              "\"unit_of_measurement\":\"%s\",", e.unit);
+            }
+            if (e.deviceClass)
+            {
+                n += snprintf(payload + n, sizeof(payload) - n,
+                              "\"device_class\":\"%s\",", e.deviceClass);
+            }
+            if (e.stateClass)
+            {
+                n += snprintf(payload + n, sizeof(payload) - n,
+                              "\"state_class\":\"%s\",", e.stateClass);
+            }
+            if (e.entityCategory)
+            {
+                n += snprintf(payload + n, sizeof(payload) - n,
+                              "\"entity_category\":\"%s\",", e.entityCategory);
+            }
+            snprintf(payload + n, sizeof(payload) - n,
+                "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
+                "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}");
+            snprintf(topic, sizeof(topic),
+                     "homeassistant/sensor/deye-bridge-daly/%s/config", e.key);
+            SendIfConnected(topic, payload, true);
+        }
+
+        for (size_t i = 0; i < sizeof(binarySensors) / sizeof(binarySensors[0]); ++i)
+        {
+            const Entity &e = binarySensors[i];
+            snprintf(payload, sizeof(payload),
+                "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
+                "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
+                "\"value_template\":\"{{ 'ON' if value_json.%s else 'OFF' }}\","
+                "\"payload_on\":\"ON\",\"payload_off\":\"OFF\",",
+                e.name, e.key, stateTopic, mBase, e.valueTemplate);
+            if (e.entityCategory)
+            {
+                const size_t used = strlen(payload);
+                snprintf(payload + used, sizeof(payload) - used,
+                         "\"entity_category\":\"%s\",", e.entityCategory);
+            }
+            const size_t used = strlen(payload);
+            snprintf(payload + used, sizeof(payload) - used,
+                "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
+                "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}");
+            snprintf(topic, sizeof(topic),
+                     "homeassistant/binary_sensor/deye-bridge-daly/%s/config", e.key);
+            SendIfConnected(topic, payload, true);
+        }
+
+        const unsigned int cellCount = mDalyDataReady
+            ? (mDaly->get.numberOfCells > 48 ? 48 : mDaly->get.numberOfCells)
+            : 0;
+        const unsigned int tempCount = mDalyDataReady
+            ? (mDaly->get.numOfTempSensors > 16 ? 16 : mDaly->get.numOfTempSensors)
+            : 0;
+        for (unsigned int i = 0; i < cellCount; ++i)
+        {
+            char key[32];
+            char name[32];
+            snprintf(key, sizeof(key), "cell_voltage_%u", i + 1);
+            snprintf(name, sizeof(name), "Cell %u Voltage", i + 1);
+            snprintf(payload, sizeof(payload),
+                "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
+                "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
+                "\"value_template\":\"{{ value_json.%s }}\","
+                "\"unit_of_measurement\":\"V\",\"device_class\":\"voltage\","
+                "\"state_class\":\"measurement\","
+                "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
+                "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}",
+                name, key, stateTopic, mBase, key);
+            snprintf(topic, sizeof(topic),
+                     "homeassistant/sensor/deye-bridge-daly/%s/config", key);
+            SendIfConnected(topic, payload, true);
+
+            snprintf(key, sizeof(key), "cell_balance_%u", i + 1);
+            snprintf(name, sizeof(name), "Cell %u Balancing", i + 1);
+            snprintf(payload, sizeof(payload),
+                "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
+                "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
+                "\"value_template\":\"{{ 'ON' if value_json.%s else 'OFF' }}\","
+                "\"payload_on\":\"ON\",\"payload_off\":\"OFF\","
+                "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
+                "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}",
+                name, key, stateTopic, mBase, key);
+            snprintf(topic, sizeof(topic),
+                     "homeassistant/binary_sensor/deye-bridge-daly/%s/config", key);
+            SendIfConnected(topic, payload, true);
+        }
+        for (unsigned int i = 0; i < tempCount; ++i)
+        {
+            char key[32];
+            char name[32];
+            snprintf(key, sizeof(key), "cell_temperature_%u", i + 1);
+            snprintf(name, sizeof(name), "Cell Temperature %u", i + 1);
+            snprintf(payload, sizeof(payload),
+                "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
+                "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
+                "\"value_template\":\"{{ value_json.%s }}\","
+                "\"unit_of_measurement\":\"\xC2\xB0" "C\",\"device_class\":\"temperature\","
+                "\"state_class\":\"measurement\","
+                "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
+                "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}",
+                name, key, stateTopic, mBase, key);
+            snprintf(topic, sizeof(topic),
+                     "homeassistant/sensor/deye-bridge-daly/%s/config", key);
+            SendIfConnected(topic, payload, true);
+        }
+
+        if (mDalyDataReady)
+        {
+            for (unsigned int i = cellCount; i < mDalyDiscoveredCells; ++i)
+            {
+                char key[32];
+                snprintf(key, sizeof(key), "cell_voltage_%u/config", i + 1);
+                snprintf(topic, sizeof(topic), "homeassistant/sensor/deye-bridge-daly/%s", key);
+                SendIfConnected(topic, "", true);
+                snprintf(key, sizeof(key), "cell_balance_%u/config", i + 1);
+                snprintf(topic, sizeof(topic), "homeassistant/binary_sensor/deye-bridge-daly/%s", key);
+                SendIfConnected(topic, "", true);
+            }
+            for (unsigned int i = tempCount; i < mDalyDiscoveredTemps; ++i)
+            {
+                char key[32];
+                snprintf(key, sizeof(key), "cell_temperature_%u/config", i + 1);
+                snprintf(topic, sizeof(topic), "homeassistant/sensor/deye-bridge-daly/%s", key);
+                SendIfConnected(topic, "", true);
+            }
+            mDalyDiscoveredCells = static_cast<uint8_t>(cellCount);
+            mDalyDiscoveredTemps = static_cast<uint8_t>(tempCount);
+        }
+    }
+
+    void MqttClient::PublishDalyValues()
+    {
+        if (!mDalyConfigured || !mDaly || !mDalyDataReady)
+        {
+            return;
+        }
+        const uint8_t cellCount = static_cast<uint8_t>(
+            mDaly->get.numberOfCells > 48 ? 48 : mDaly->get.numberOfCells);
+        const uint8_t tempCount = static_cast<uint8_t>(
+            mDaly->get.numOfTempSensors > 16 ? 16 : mDaly->get.numOfTempSensors);
+        if (cellCount != mDalyDiscoveredCells || tempCount != mDalyDiscoveredTemps)
+        {
+            AdvertiseDalyDiscovery();
+        }
+
+        char topic[80];
+        snprintf(topic, sizeof(topic), "%sbms", mBase);
+        SendIfConnected(topic, mDalyPayload, true);
     }
 
     void MqttClient::HandleCommand(char *topic, byte *payload, unsigned int length)

@@ -277,16 +277,19 @@ namespace DeyeBridge
 
     void WebConfig::ServeDiag(WiFiClient &client)
     {
-        char json[384];
+        char json[448];
         snprintf(json, sizeof(json),
                  "{\"firmware_version\":\"" FIRMWARE_VERSION "\","
                  "\"mqtt_connected\":%s,\"victron_configured\":%s,"
-                 "\"victron_data_received\":%s,\"rtu_sweeps\":%u,\"rtu_errors\":%u,"
+                 "\"victron_data_received\":%s,\"daly_configured\":%s,"
+                 "\"daly_connected\":%s,\"rtu_sweeps\":%u,\"rtu_errors\":%u,"
                  "\"rtu_timeouts\":%u,\"rtu_crc\":%u,\"rtu_exceptions\":%u,"
                  "\"valid_registers\":%u,\"rssi\":%d,\"uptime_ms\":%lu}",
                  (mMqtt && mMqtt->Connected()) ? "true" : "false",
                  (mMqtt && mMqtt->VictronConfigured()) ? "true" : "false",
                  (mMqtt && mMqtt->VictronDataReceived()) ? "true" : "false",
+                 (mMqtt && mMqtt->DalyConfigured()) ? "true" : "false",
+                 (mMqtt && mMqtt->DalyConnected()) ? "true" : "false",
                  mPoller ? static_cast<unsigned>(mPoller->SweepCount()) : 0,
                  mPoller ? static_cast<unsigned>(mPoller->ErrorCount()) : 0,
                  mRtu ? static_cast<unsigned>(mRtu->TimeoutCount()) : 0,
@@ -309,6 +312,14 @@ namespace DeyeBridge
         {
             snprintf(dePinText, sizeof(dePinText), "%d", s.rtuDePin);
         }
+        char dalyRxPinText[8] = "";
+        char dalyTxPinText[8] = "";
+        char dalyDePinText[8] = "";
+        char dalyRePinText[8] = "";
+        if (s.dalyRxPin >= 0) { snprintf(dalyRxPinText, sizeof(dalyRxPinText), "%d", s.dalyRxPin); }
+        if (s.dalyTxPin >= 0) { snprintf(dalyTxPinText, sizeof(dalyTxPinText), "%d", s.dalyTxPin); }
+        if (s.dalyDePin >= 0) { snprintf(dalyDePinText, sizeof(dalyDePinText), "%d", s.dalyDePin); }
+        if (s.dalyRePin >= 0) { snprintf(dalyRePinText, sizeof(dalyRePinText), "%d", s.dalyRePin); }
 
         char ssidEsc[sizeof(s.wifiSsid) * 6];
         char passEsc[sizeof(s.wifiPassword) * 6];
@@ -456,6 +467,20 @@ namespace DeyeBridge
             "<p class='hint'>DE/RE nur bei MAX485-Modulen mit Richtungssteuerung n&ouml;tig. "
             "Leer lassen oder 0 eintragen bei Auto-Direction-Transceivern.</p></div>"
 
+            "<h2>Daly BMS RS485</h2>"
+            "<div class='row2'><div class='field'><label>Daly RX GPIO (RO)</label>"
+            "<input type='number' name='daly_rx' min='0' max='48' value='%s'></div>"
+            "<div class='field'><label>Daly TX GPIO (DI)</label>"
+            "<input type='number' name='daly_tx' min='0' max='48' value='%s'></div></div>"
+            "<div class='row2'><div class='field'><label>Daly DE GPIO</label>"
+            "<input type='number' name='daly_de' min='0' max='48' value='%s'></div>"
+            "<div class='field'><label>Daly RE GPIO</label>"
+            "<input type='number' name='daly_re' min='0' max='48' value='%s'></div></div>"
+            "<p class='hint'>RX und TX leer lassen, um Daly zu deaktivieren. "
+            "DE/RE bei automatischer Richtung leer lassen; wenn DE und RE am Adapter "
+            "verbunden sind, f&uuml;r beide dieselbe GPIO-Nummer eintragen. "
+            "Daly ben&ouml;tigt einen eigenen RS485-Port und darf keine Deye-RTU-Pins teilen.</p>"
+
             "<h2><svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='10'/><polyline points='12 6 12 12 16 14'/></svg>"
             "Intervalle</h2>"
             "<div class='row2'><div class='field'><label>Poll Intervall (ms)</label>"
@@ -528,6 +553,7 @@ namespace DeyeBridge
             pass2Esc, clientEsc, baseEsc, victronMacEsc, victronKeyEsc,
             s.slaveId, static_cast<unsigned long>(s.rtuBaud),
             s.rtuTxPin, s.rtuRxPin, dePinText,
+            dalyRxPinText, dalyTxPinText, dalyDePinText, dalyRePinText,
             static_cast<unsigned long>(s.pollIntervalMs),
             static_cast<unsigned long>(s.publishIntervalMs));
 
@@ -587,6 +613,45 @@ namespace DeyeBridge
         return value < minValue ? minValue : (value > maxValue ? maxValue : value);
     }
 
+    static bool IsDalyPinConfigurationValid(const Settings &settings)
+    {
+        const bool hasRx = settings.dalyRxPin >= 0;
+        const bool hasTx = settings.dalyTxPin >= 0;
+        const bool hasDe = settings.dalyDePin >= 0;
+        const bool hasRe = settings.dalyRePin >= 0;
+        if (!hasRx && !hasTx && !hasDe && !hasRe)
+        {
+            return true;
+        }
+        if (!hasRx || !hasTx || settings.dalyRxPin == settings.dalyTxPin || hasDe != hasRe)
+        {
+            return false;
+        }
+
+        const int pins[] = {settings.dalyRxPin, settings.dalyTxPin,
+                            settings.dalyDePin, settings.dalyRePin};
+        for (size_t i = 0; i < sizeof(pins) / sizeof(pins[0]); ++i)
+        {
+            if (pins[i] < 0)
+            {
+                continue;
+            }
+            if (pins[i] == settings.rtuRxPin || pins[i] == settings.rtuTxPin ||
+                (settings.rtuDePin > 0 && pins[i] == settings.rtuDePin))
+            {
+                return false;
+            }
+            for (size_t j = i + 1; j < sizeof(pins) / sizeof(pins[0]); ++j)
+            {
+                if (pins[i] == pins[j] && !(i == 2 && j == 3))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     void WebConfig::HandleSave(WiFiClient &client, const char *body)
     {
         Settings &s = mStore->Get();
@@ -615,6 +680,21 @@ namespace DeyeBridge
         CopyFormField(body, "rtu_de", buffer, sizeof(buffer));
         // Empty or 0 = auto-direction transceiver (no DE pin)
         s.rtuDePin = buffer[0] ? static_cast<int>(ParseInRange(buffer, 0, 48)) : -1;
+        CopyFormField(body, "daly_rx", buffer, sizeof(buffer));
+        s.dalyRxPin = buffer[0] ? static_cast<int>(ParseInRange(buffer, 0, 48)) : -1;
+        CopyFormField(body, "daly_tx", buffer, sizeof(buffer));
+        s.dalyTxPin = buffer[0] ? static_cast<int>(ParseInRange(buffer, 0, 48)) : -1;
+        CopyFormField(body, "daly_de", buffer, sizeof(buffer));
+        s.dalyDePin = buffer[0] ? static_cast<int>(ParseInRange(buffer, 0, 48)) : -1;
+        CopyFormField(body, "daly_re", buffer, sizeof(buffer));
+        s.dalyRePin = buffer[0] ? static_cast<int>(ParseInRange(buffer, 0, 48)) : -1;
+        if (!IsDalyPinConfigurationValid(s))
+        {
+            SendResponse(client, "text/plain",
+                         "Invalid Daly pin setup: configure distinct RX/TX pins, "
+                         "both or neither DE/RE pins, and do not share Deye RTU pins.");
+            return;
+        }
         CopyFormField(body, "poll_ms", buffer, sizeof(buffer));
         if (buffer[0]) { s.pollIntervalMs = static_cast<uint32_t>(ParseInRange(buffer, 250, 600000)); }
         CopyFormField(body, "pub_ms", buffer, sizeof(buffer));

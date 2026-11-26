@@ -12,12 +12,23 @@
 #include "core/WriteQueue.h"
 #include "tcp/ModbusTcpServer.h"
 #include "mqtt/MqttClient.h"
+#include <stdarg.h>
 
 using DeyeBridge::RegisterCache;
 using DeyeBridge::SettingsStore;
 using DeyeBridge::WebConfig;
 using DeyeBridge::WriteQueue;
 using Rtu::RtuMaster;
+
+void writeLog(const char *format, ...)
+{
+    char message[192];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+    Log::warn("%s", message);
+}
 
 static SettingsStore gSettings;
 static RegisterCache gCache(Config::RegisterSpaceEnd);

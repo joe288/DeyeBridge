@@ -20,6 +20,10 @@ namespace DeyeBridge
         char mqttBaseTopic[33] = "deye";
         char victronMac[18] = "";
         char victronKey[33] = "";
+        int dalyRxPin = -1;
+        int dalyTxPin = -1;
+        int dalyDePin = -1;
+        int dalyRePin = -1;
         uint32_t pollIntervalMs = 2000;
         uint32_t publishIntervalMs = 5000;
         uint8_t slaveId = 1;

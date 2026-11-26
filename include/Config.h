@@ -2,15 +2,12 @@
 
 // Firmware version, baked into MQTT discovery, /diag and the web footer.
 // Bump on every release; tools/deploy.sh reads it from here.
-#define FIRMWARE_VERSION "1.4.6"
+#define FIRMWARE_VERSION "1.5.0"
 
 namespace Config
 {
-    // PubSubClient packet buffer. The largest MQTT publish is the JSON state
-    // message (~1.7 kB with all 76 fields); with the default 768-byte buffer
-    // publish() silently failed and the {base}/state topic never carried data.
-    // test_core asserts the worst-case state JSON still fits.
-    constexpr size_t MqttBufferBytes = 3072;
+    // PubSubClient packet buffer for the Deye state and Daly cell telemetry.
+    constexpr size_t MqttBufferBytes = 4096;
     // RS485 / Modbus RTU (Deye hybrid inverter, slave 1, 9600 8N1)
     constexpr int RtuUartNum = 2;
     constexpr int RtuTxPin = 12;
@@ -35,6 +32,7 @@ namespace Config
     constexpr uint32_t PollIntervalMs = 2000;      // hot blocks cadence
     constexpr uint32_t MqttPublishIntervalMs = 5000;
     constexpr uint32_t MqttReconnectIntervalMs = 5000;
+    constexpr uint32_t DalyPollIntervalMs = 2000;
 
     // Watchdog: main loop must notify at least this often
     constexpr uint32_t WatchdogTimeoutMs = 20000;

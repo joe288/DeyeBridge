@@ -53,6 +53,10 @@ namespace DeyeBridge
         victronMac.toCharArray(mSettings.victronMac, sizeof(mSettings.victronMac));
         const String victronKey = mPrefs.getString("victron_key", "");
         victronKey.toCharArray(mSettings.victronKey, sizeof(mSettings.victronKey));
+        mSettings.dalyRxPin = mPrefs.getInt("daly_rx", -1);
+        mSettings.dalyTxPin = mPrefs.getInt("daly_tx", -1);
+        mSettings.dalyDePin = mPrefs.getInt("daly_de", -1);
+        mSettings.dalyRePin = mPrefs.getInt("daly_re", -1);
 
         mSettings.pollIntervalMs = mPrefs.getULong("poll_ms", 2000);
         mSettings.publishIntervalMs = mPrefs.getULong("pub_ms", 5000);
@@ -83,6 +87,10 @@ namespace DeyeBridge
         mPrefs.putString("mqtt_base", mSettings.mqttBaseTopic);
         mPrefs.putString("victron_mac", mSettings.victronMac);
         mPrefs.putString("victron_key", mSettings.victronKey);
+        mPrefs.putInt("daly_rx", mSettings.dalyRxPin);
+        mPrefs.putInt("daly_tx", mSettings.dalyTxPin);
+        mPrefs.putInt("daly_de", mSettings.dalyDePin);
+        mPrefs.putInt("daly_re", mSettings.dalyRePin);
         mPrefs.putULong("poll_ms", mSettings.pollIntervalMs);
         mPrefs.putULong("pub_ms", mSettings.publishIntervalMs);
         mPrefs.putUChar("slave_id", mSettings.slaveId);

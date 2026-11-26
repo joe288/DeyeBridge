@@ -8,6 +8,8 @@
 #include <freertos/portmacro.h>
 // Disambiguate the Arduino wrapper from the library's case-colliding core header on Windows.
 #include <../src/VictronBLE.h>
+#include "../core/daly.h"
+#include "../../include/Config.h"
 #include "../../include/DeyeRegisters.h"
 #include "../core/RegisterCache.h"
 #include "../core/WriteQueue.h"
@@ -37,6 +39,11 @@ namespace DeyeBridge
             portEXIT_CRITICAL(&mVictronMux);
             return received;
         }
+        bool DalyConfigured() const { return mDalyConfigured; }
+        bool DalyConnected() const
+        {
+            return mDalyConfigured && mDaly && mDaly->get.connectionState;
+        }
         void PublishDiscovery();   // re-publish after config changes (debug)
 
     private:
@@ -51,6 +58,11 @@ namespace DeyeBridge
         void UpdateVictronEnergy();
         void SaveVictronEnergy(bool force);
         static void VictronDataCallback(const VictronDevice *device);
+        void ConfigureDaly(const Settings &settings);
+        void ProcessDaly();
+        void CaptureDalyState();
+        void PublishDalyValues();
+        void AdvertiseDalyDiscovery();
 
         void Topic(char *out, size_t size, const char *suffix) const;
         void FormatValue(const DeyeRegisters::SensorEntity &entity, char *out, size_t size) const;
@@ -86,17 +98,24 @@ namespace DeyeBridge
         char mVictronMac[13] = {};
         VictronBLE mVictron;
         Preferences mVictronPreferences;
+        DalyBms *mDaly = nullptr;
         VictronSample mVictronSample = {};
         VictronEnergyState mVictronEnergy = {};
+        char mDalyPayload[Config::MqttBufferBytes - 128] = {};
         mutable portMUX_TYPE mVictronMux = portMUX_INITIALIZER_UNLOCKED;
         uint32_t mNextPublishMs = 0;
         uint32_t mNextReconnectMs = 0;
+        uint32_t mNextDalyRequestMs = 0;
         uint32_t mLastVictronEnergySaveMs = 0;
         uint32_t mLastProcessedVictronUpdate = 0;
         bool mDiscoverySent = false;
         bool mVictronConfigured = false;
         bool mVictronPreferencesReady = false;
         bool mVictronEnergyDirty = false;
+        bool mDalyConfigured = false;
+        bool mDalyDataReady = false;
+        uint8_t mDalyDiscoveredCells = 0;
+        uint8_t mDalyDiscoveredTemps = 0;
 
         static MqttClient *sVictronCallbackClient;
     };

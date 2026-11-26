@@ -13,8 +13,10 @@ eingetragen wurde, erscheinen alle Entities automatisch (MQTT Discovery).
 | Verfügbarkeit (LWT) | `<base>/status` (`online`/`offline`, retained) |
 | Steuerung | `<base>/set/<key>` (z. B. `deye/set/max_sell_power`) |
 | Victron BLE Solar Charger | `<base>/victron/<mac>` (JSON, MAC ohne Trennzeichen) |
+| Daly BMS | `<base>/bms` (JSON inkl. Pack-, Zell- und Temperaturdaten) |
 | HA-Discovery | `homeassistant/<typ>/deye-bridge/<key>/config` (retained) |
 | Victron HA-Discovery | `homeassistant/sensor/deye-bridge-victron/<mac>_<key>/config` (retained) |
+| Daly HA-Discovery | `homeassistant/<typ>/deye-bridge-daly/<key>/config` (retained) |
 
 ## Victron Solar Charger per BLE
 
@@ -34,6 +36,23 @@ aktuellen Tagesertrag; ein historischer Lebenszeitwert ist nicht verfügbar.
 Der eigene Topic-Zweig und das Discovery-Präfix `deye-bridge-victron` halten
 die Victron-Entities getrennt von den Deye-Inverter-Entities. Ohne vollständige
 MAC-Adresse und Schlüssel bleibt die BLE-Erfassung deaktiviert.
+
+## Daly BMS per RS485
+
+Im Web-Setup unter „Daly BMS RS485“ die GPIOs für RX und TX des eigenen
+RS485-Adapters eintragen. DE und RE sind nur für Adapter mit Richtungspin
+erforderlich; wenn beide Adapterleitungen miteinander verbunden sind, dieselbe
+GPIO-Nummer in beide Felder eintragen. Leere RX-/TX-Felder deaktivieren Daly.
+Die Daly-Pins müssen von den Deye-RTU-Pins verschieden sein; ungültige oder
+kollidierende Belegungen werden beim Speichern abgewiesen.
+
+Nach dem Neustart veröffentlicht DeyeBridge Daly-Daten als JSON unter
+`<base>/bms`. Home Assistant legt ein separates Gerät „Daly BMS“ mit Pack-,
+Ladezustands-, Zellspannungs-, Temperatur-, FET- und Diagnose-Entities an.
+Zellspannungs-, Zell-Balancing- und Temperatur-Entities werden passend zur
+vom BMS gemeldeten Zell- und Sensoranzahl angelegt. `/diag` zeigt
+`daly_configured` sowie `daly_connected`; das zweite Feld wird erst nach einer
+erfolgreichen Antwort des BMS aktiv.
 
 ## Sensor-Entities
 
