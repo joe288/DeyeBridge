@@ -57,6 +57,8 @@ namespace DeyeBridge
         mSettings.dalyTxPin = mPrefs.getInt("daly_tx", -1);
         mSettings.dalyDePin = mPrefs.getInt("daly_de", -1);
         mSettings.dalyRePin = mPrefs.getInt("daly_re", -1);
+        mSettings.heaterPin = mPrefs.getInt("heater_pin", -1);
+        mSettings.heaterActiveLow = mPrefs.getBool("heater_low", false);
 
         mSettings.pollIntervalMs = mPrefs.getULong("poll_ms", 2000);
         mSettings.publishIntervalMs = mPrefs.getULong("pub_ms", 5000);
@@ -91,6 +93,8 @@ namespace DeyeBridge
         mPrefs.putInt("daly_tx", mSettings.dalyTxPin);
         mPrefs.putInt("daly_de", mSettings.dalyDePin);
         mPrefs.putInt("daly_re", mSettings.dalyRePin);
+        mPrefs.putInt("heater_pin", mSettings.heaterPin);
+        mPrefs.putBool("heater_low", mSettings.heaterActiveLow);
         mPrefs.putULong("poll_ms", mSettings.pollIntervalMs);
         mPrefs.putULong("pub_ms", mSettings.publishIntervalMs);
         mPrefs.putUChar("slave_id", mSettings.slaveId);

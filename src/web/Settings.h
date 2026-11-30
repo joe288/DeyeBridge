@@ -24,6 +24,8 @@ namespace DeyeBridge
         int dalyTxPin = -1;
         int dalyDePin = -1;
         int dalyRePin = -1;
+        int heaterPin = -1;
+        bool heaterActiveLow = false;
         uint32_t pollIntervalMs = 2000;
         uint32_t publishIntervalMs = 5000;
         uint8_t slaveId = 1;

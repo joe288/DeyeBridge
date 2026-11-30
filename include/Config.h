@@ -2,7 +2,7 @@
 
 // Firmware version, baked into MQTT discovery, /diag and the web footer.
 // Bump on every release; tools/deploy.sh reads it from here.
-#define FIRMWARE_VERSION "1.5.0"
+#define FIRMWARE_VERSION "1.5.2"
 
 namespace Config
 {

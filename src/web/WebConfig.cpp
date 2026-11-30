@@ -316,10 +316,14 @@ namespace DeyeBridge
         char dalyTxPinText[8] = "";
         char dalyDePinText[8] = "";
         char dalyRePinText[8] = "";
+        char heaterPinText[8] = "";
         if (s.dalyRxPin >= 0) { snprintf(dalyRxPinText, sizeof(dalyRxPinText), "%d", s.dalyRxPin); }
         if (s.dalyTxPin >= 0) { snprintf(dalyTxPinText, sizeof(dalyTxPinText), "%d", s.dalyTxPin); }
         if (s.dalyDePin >= 0) { snprintf(dalyDePinText, sizeof(dalyDePinText), "%d", s.dalyDePin); }
         if (s.dalyRePin >= 0) { snprintf(dalyRePinText, sizeof(dalyRePinText), "%d", s.dalyRePin); }
+        if (s.heaterPin >= 0) { snprintf(heaterPinText, sizeof(heaterPinText), "%d", s.heaterPin); }
+        const char *heaterActiveHighSelected = s.heaterActiveLow ? "" : " selected";
+        const char *heaterActiveLowSelected = s.heaterActiveLow ? " selected" : "";
 
         char ssidEsc[sizeof(s.wifiSsid) * 6];
         char passEsc[sizeof(s.wifiPassword) * 6];
@@ -386,6 +390,8 @@ namespace DeyeBridge
             "input{width:100%%;padding:.6rem .75rem;border:1px solid var(--border);"
             "border-radius:10px;font-size:.95rem;background:var(--bg);color:var(--text);"
             "transition:border-color .15s,box-shadow .15s}"
+            "select{width:100%%;padding:.6rem .75rem;border:1px solid var(--border);"
+            "border-radius:10px;font-size:.95rem;background:var(--bg);color:var(--text)}"
             "input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}"
             "button{background:var(--accent);color:#fff;border:none;border-radius:10px;"
             "padding:.7rem 1.5rem;font-size:.92rem;font-weight:700;cursor:pointer;"
@@ -481,6 +487,20 @@ namespace DeyeBridge
             "verbunden sind, f&uuml;r beide dieselbe GPIO-Nummer eintragen. "
             "Daly ben&ouml;tigt einen eigenen RS485-Port und darf keine Deye-RTU-Pins teilen.</p>"
 
+            "<h3>Akkuheizung (manuell &uuml;ber Home Assistant)</h3>"
+            "<div class='row2'><div class='field'><label>Heizungs-Ausgang GPIO (optional)</label>"
+            "<input type='number' name='heater_pin' min='0' max='48' value='%s'></div>"
+            "<div class='field'><label>Ausgang aktiv bei</label>"
+            "<select name='heater_polarity'>"
+            "<option value='high'%s>HIGH (aktive-high Relais)</option>"
+            "<option value='low'%s>LOW (aktive-low Relais)</option>"
+            "</select></div></div>"
+            "<p class='hint'>GPIO leer lassen, um den Ausgang zu deaktivieren. "
+            "Der Ausgang startet nach jedem Neustart ausgeschaltet und erscheint als "
+            "Schalter beim Daly-BMS in Home Assistant. Nur einen geeigneten Relais- oder "
+            "MOSFET-Treiber verwenden, niemals die Heizung direkt am GPIO anschlie&szlig;en. "
+            "Der GPIO-Pin darf nicht mit Daly- oder Deye-Pins geteilt werden.</p>"
+
             "<h2><svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='10'/><polyline points='12 6 12 12 16 14'/></svg>"
             "Intervalle</h2>"
             "<div class='row2'><div class='field'><label>Poll Intervall (ms)</label>"
@@ -554,6 +574,7 @@ namespace DeyeBridge
             s.slaveId, static_cast<unsigned long>(s.rtuBaud),
             s.rtuTxPin, s.rtuRxPin, dePinText,
             dalyRxPinText, dalyTxPinText, dalyDePinText, dalyRePinText,
+            heaterPinText, heaterActiveHighSelected, heaterActiveLowSelected,
             static_cast<unsigned long>(s.pollIntervalMs),
             static_cast<unsigned long>(s.publishIntervalMs));
 
@@ -619,17 +640,20 @@ namespace DeyeBridge
         const bool hasTx = settings.dalyTxPin >= 0;
         const bool hasDe = settings.dalyDePin >= 0;
         const bool hasRe = settings.dalyRePin >= 0;
-        if (!hasRx && !hasTx && !hasDe && !hasRe)
+        const bool hasHeater = settings.heaterPin >= 0;
+        const bool hasDalyPins = hasRx || hasTx || hasDe || hasRe;
+        if (!hasDalyPins && !hasHeater)
         {
             return true;
         }
-        if (!hasRx || !hasTx || settings.dalyRxPin == settings.dalyTxPin || hasDe != hasRe)
+        if (hasDalyPins &&
+            (!hasRx || !hasTx || settings.dalyRxPin == settings.dalyTxPin || hasDe != hasRe))
         {
             return false;
         }
 
         const int pins[] = {settings.dalyRxPin, settings.dalyTxPin,
-                            settings.dalyDePin, settings.dalyRePin};
+                            settings.dalyDePin, settings.dalyRePin, settings.heaterPin};
         for (size_t i = 0; i < sizeof(pins) / sizeof(pins[0]); ++i)
         {
             if (pins[i] < 0)
@@ -688,10 +712,14 @@ namespace DeyeBridge
         s.dalyDePin = buffer[0] ? static_cast<int>(ParseInRange(buffer, 0, 48)) : -1;
         CopyFormField(body, "daly_re", buffer, sizeof(buffer));
         s.dalyRePin = buffer[0] ? static_cast<int>(ParseInRange(buffer, 0, 48)) : -1;
+        CopyFormField(body, "heater_pin", buffer, sizeof(buffer));
+        s.heaterPin = buffer[0] ? static_cast<int>(ParseInRange(buffer, 0, 48)) : -1;
+        CopyFormField(body, "heater_polarity", buffer, sizeof(buffer));
+        s.heaterActiveLow = strcmp(buffer, "low") == 0;
         if (!IsDalyPinConfigurationValid(s))
         {
             SendResponse(client, "text/plain",
-                         "Invalid Daly pin setup: configure distinct RX/TX pins, "
+                         "Invalid Daly/heater pin setup: configure distinct pins, "
                          "both or neither DE/RE pins, and do not share Deye RTU pins.");
             return;
         }

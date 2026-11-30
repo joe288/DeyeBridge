@@ -54,6 +54,27 @@ vom BMS gemeldeten Zell- und Sensoranzahl angelegt. `/diag` zeigt
 `daly_configured` sowie `daly_connected`; das zweite Feld wird erst nach einer
 erfolgreichen Antwort des BMS aktiv.
 
+Die Lade- und Entlade-MOSFETs können per Home-Assistant-Switch oder direkt per
+MQTT geschaltet werden:
+
+```text
+<base>/bms/set/charge_fet       ON | OFF
+<base>/bms/set/discharge_fet    ON | OFF
+```
+
+Die Akkuheizung wird manuell über den Switch „Akkuheizung“ im Daly-BMS-Gerät
+geschaltet. Dafür im Web-Setup einen freien Heizungs-GPIO wählen und die
+Ausgangspolarität passend zum Relais-/MOSFET-Treiber einstellen. Der Zustand
+wird unter `<base>/bms/heater/state` veröffentlicht und über
+`<base>/bms/set/heater` gesteuert. Der Ausgang startet nach jedem Neustart AUS;
+er ist unabhängig von der Daly-RS485-Verbindung manuell bedienbar.
+
+Den GPIO nur als Steuersignal für einen geeigneten Relais- oder MOSFET-Treiber
+verwenden, nicht direkt für die Heizung. Der Ausgang darf keine Daly- oder
+Deye-RTU-Pins teilen.
+
+SOC setzen und BMS-Reset sind in dieser Firmware absichtlich nicht verfügbar.
+
 ## Sensor-Entities
 
 Vollständige Abbildung des Register-Satzes der Referenz-ESPHome-Konfiguration:

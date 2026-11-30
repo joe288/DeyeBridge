@@ -112,7 +112,7 @@ namespace DeyeBridge
     static bool HasPinConflict(const Settings &settings)
     {
         const int pins[] = {settings.dalyRxPin, settings.dalyTxPin,
-                            settings.dalyDePin, settings.dalyRePin};
+                            settings.dalyDePin, settings.dalyRePin, settings.heaterPin};
         for (size_t i = 0; i < sizeof(pins) / sizeof(pins[0]); ++i)
         {
             if (pins[i] < 0)
@@ -213,6 +213,7 @@ namespace DeyeBridge
         });
 
         mNextReconnectMs = 0;
+        ConfigureHeater(settings);
         ConfigureDaly(settings);
     }
 
@@ -254,6 +255,8 @@ namespace DeyeBridge
 
         char setTopic[64];
         snprintf(setTopic, sizeof(setTopic), "%sset/+", mBase);
+        mClient.subscribe(setTopic, 1);
+        snprintf(setTopic, sizeof(setTopic), "%sbms/set/+", mBase);
         mClient.subscribe(setTopic, 1);
 
         SendIfConnected(statusTopic, "online", true);
@@ -341,6 +344,50 @@ namespace DeyeBridge
         Log::info("Daly: RS485 monitoring enabled (RX %d, TX %d, DE %d, RE %d)",
                   settings.dalyRxPin, settings.dalyTxPin,
                   settings.dalyDePin, settings.dalyRePin);
+    }
+
+    void MqttClient::ConfigureHeater(const Settings &settings)
+    {
+        if (settings.heaterPin < 0)
+        {
+            return;
+        }
+        if (HasPinConflict(settings))
+        {
+            Log::error("Heater: configured GPIO conflicts with Daly or Deye RTU pins");
+            return;
+        }
+
+        mHeaterPin = settings.heaterPin;
+        mHeaterActiveLow = settings.heaterActiveLow;
+        const uint8_t offLevel = mHeaterActiveLow ? HIGH : LOW;
+        digitalWrite(mHeaterPin, offLevel);
+        pinMode(mHeaterPin, OUTPUT);
+        mHeaterConfigured = true;
+        Log::info("Heater: manual GPIO output enabled on pin %d (%s active)",
+                  mHeaterPin, mHeaterActiveLow ? "LOW" : "HIGH");
+    }
+
+    void MqttClient::SetHeaterOutput(bool enabled)
+    {
+        if (!mHeaterConfigured)
+        {
+            return;
+        }
+        const uint8_t level = (enabled != mHeaterActiveLow) ? HIGH : LOW;
+        digitalWrite(mHeaterPin, level);
+        mHeaterOn = enabled;
+    }
+
+    void MqttClient::PublishHeaterState()
+    {
+        if (!mHeaterConfigured)
+        {
+            return;
+        }
+        char topic[80];
+        snprintf(topic, sizeof(topic), "%sbms/heater/state", mBase);
+        SendIfConnected(topic, mHeaterOn ? "ON" : "OFF", true);
     }
 
     void MqttClient::ProcessDaly()
@@ -739,6 +786,7 @@ namespace DeyeBridge
 
         PublishVictronValues();
         PublishDalyValues();
+        PublishHeaterState();
     }
 
     void MqttClient::VictronDataCallback(const VictronDevice *device)
@@ -958,7 +1006,7 @@ namespace DeyeBridge
 
     void MqttClient::AdvertiseDalyDiscovery()
     {
-        if (!mDalyConfigured || !mDaly)
+        if ((!mDalyConfigured || !mDaly) && !mHeaterConfigured)
         {
             return;
         }
@@ -1005,146 +1053,200 @@ namespace DeyeBridge
         snprintf(stateTopic, sizeof(stateTopic), "%sbms", mBase);
         char topic[128];
         char payload[700];
-        for (size_t i = 0; i < sizeof(sensors) / sizeof(sensors[0]); ++i)
+        if (mDalyConfigured && mDaly)
         {
-            const Entity &e = sensors[i];
-            int n = snprintf(payload, sizeof(payload),
-                "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
-                "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
-                "\"value_template\":\"%s\",",
-                e.name, e.key, stateTopic, mBase, e.valueTemplate);
-            if (e.unit)
+            for (size_t i = 0; i < sizeof(sensors) / sizeof(sensors[0]); ++i)
             {
-                n += snprintf(payload + n, sizeof(payload) - n,
-                              "\"unit_of_measurement\":\"%s\",", e.unit);
+                const Entity &e = sensors[i];
+                int n = snprintf(payload, sizeof(payload),
+                    "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
+                    "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
+                    "\"value_template\":\"%s\",",
+                    e.name, e.key, stateTopic, mBase, e.valueTemplate);
+                if (e.unit)
+                {
+                    n += snprintf(payload + n, sizeof(payload) - n,
+                                  "\"unit_of_measurement\":\"%s\",", e.unit);
+                }
+                if (e.deviceClass)
+                {
+                    n += snprintf(payload + n, sizeof(payload) - n,
+                                  "\"device_class\":\"%s\",", e.deviceClass);
+                }
+                if (e.stateClass)
+                {
+                    n += snprintf(payload + n, sizeof(payload) - n,
+                                  "\"state_class\":\"%s\",", e.stateClass);
+                }
+                if (e.entityCategory)
+                {
+                    n += snprintf(payload + n, sizeof(payload) - n,
+                                  "\"entity_category\":\"%s\",", e.entityCategory);
+                }
+                snprintf(payload + n, sizeof(payload) - n,
+                    "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
+                    "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}");
+                snprintf(topic, sizeof(topic),
+                         "homeassistant/sensor/deye-bridge-daly/%s/config", e.key);
+                SendIfConnected(topic, payload, true);
             }
-            if (e.deviceClass)
-            {
-                n += snprintf(payload + n, sizeof(payload) - n,
-                              "\"device_class\":\"%s\",", e.deviceClass);
-            }
-            if (e.stateClass)
-            {
-                n += snprintf(payload + n, sizeof(payload) - n,
-                              "\"state_class\":\"%s\",", e.stateClass);
-            }
-            if (e.entityCategory)
-            {
-                n += snprintf(payload + n, sizeof(payload) - n,
-                              "\"entity_category\":\"%s\",", e.entityCategory);
-            }
-            snprintf(payload + n, sizeof(payload) - n,
-                "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
-                "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}");
-            snprintf(topic, sizeof(topic),
-                     "homeassistant/sensor/deye-bridge-daly/%s/config", e.key);
-            SendIfConnected(topic, payload, true);
-        }
 
-        for (size_t i = 0; i < sizeof(binarySensors) / sizeof(binarySensors[0]); ++i)
-        {
-            const Entity &e = binarySensors[i];
-            snprintf(payload, sizeof(payload),
-                "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
-                "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
-                "\"value_template\":\"{{ 'ON' if value_json.%s else 'OFF' }}\","
-                "\"payload_on\":\"ON\",\"payload_off\":\"OFF\",",
-                e.name, e.key, stateTopic, mBase, e.valueTemplate);
-            if (e.entityCategory)
+            for (size_t i = 0; i < sizeof(binarySensors) / sizeof(binarySensors[0]); ++i)
             {
+                const Entity &e = binarySensors[i];
+                snprintf(payload, sizeof(payload),
+                    "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
+                    "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
+                    "\"value_template\":\"{{ 'ON' if value_json.%s else 'OFF' }}\","
+                    "\"payload_on\":\"ON\",\"payload_off\":\"OFF\",",
+                    e.name, e.key, stateTopic, mBase, e.valueTemplate);
+                if (e.entityCategory)
+                {
+                    const size_t used = strlen(payload);
+                    snprintf(payload + used, sizeof(payload) - used,
+                             "\"entity_category\":\"%s\",", e.entityCategory);
+                }
                 const size_t used = strlen(payload);
                 snprintf(payload + used, sizeof(payload) - used,
-                         "\"entity_category\":\"%s\",", e.entityCategory);
+                    "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
+                    "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}");
+                snprintf(topic, sizeof(topic),
+                         "homeassistant/binary_sensor/deye-bridge-daly/%s/config", e.key);
+                SendIfConnected(topic, payload, true);
             }
-            const size_t used = strlen(payload);
-            snprintf(payload + used, sizeof(payload) - used,
-                "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
-                "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}");
-            snprintf(topic, sizeof(topic),
-                     "homeassistant/binary_sensor/deye-bridge-daly/%s/config", e.key);
-            SendIfConnected(topic, payload, true);
+
+            struct SwitchEntity
+            {
+                const char *key;
+                const char *name;
+                const char *valueTemplate;
+            };
+            static const SwitchEntity switches[] = {
+                {"charge_fet", "Charge MOSFET", "chargeFetState"},
+                {"discharge_fet", "Discharge MOSFET", "disChargeFetState"},
+            };
+            for (size_t i = 0; i < sizeof(switches) / sizeof(switches[0]); ++i)
+            {
+                const SwitchEntity &e = switches[i];
+                char commandTopic[80];
+                snprintf(commandTopic, sizeof(commandTopic), "%sbms/set/%s", mBase, e.key);
+                snprintf(payload, sizeof(payload),
+                    "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
+                    "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
+                    "\"value_template\":\"{{ 'ON' if value_json.%s else 'OFF' }}\","
+                    "\"command_topic\":\"%s\",\"payload_on\":\"ON\",\"payload_off\":\"OFF\","
+                    "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
+                    "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}",
+                    e.name, e.key, stateTopic, mBase, e.valueTemplate, commandTopic);
+                snprintf(topic, sizeof(topic),
+                         "homeassistant/switch/deye-bridge-daly/%s/config", e.key);
+                SendIfConnected(topic, payload, true);
+            }
+
+            const unsigned int cellCount = mDalyDataReady
+                ? (mDaly->get.numberOfCells > 48 ? 48 : mDaly->get.numberOfCells)
+                : 0;
+            const unsigned int tempCount = mDalyDataReady
+                ? (mDaly->get.numOfTempSensors > 16 ? 16 : mDaly->get.numOfTempSensors)
+                : 0;
+            for (unsigned int i = 0; i < cellCount; ++i)
+            {
+                char key[32];
+                char name[32];
+                snprintf(key, sizeof(key), "cell_voltage_%u", i + 1);
+                snprintf(name, sizeof(name), "Cell %u Voltage", i + 1);
+                snprintf(payload, sizeof(payload),
+                    "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
+                    "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
+                    "\"value_template\":\"{{ value_json.%s }}\","
+                    "\"unit_of_measurement\":\"V\",\"device_class\":\"voltage\","
+                    "\"state_class\":\"measurement\","
+                    "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
+                    "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}",
+                    name, key, stateTopic, mBase, key);
+                snprintf(topic, sizeof(topic),
+                         "homeassistant/sensor/deye-bridge-daly/%s/config", key);
+                SendIfConnected(topic, payload, true);
+
+                snprintf(key, sizeof(key), "cell_balance_%u", i + 1);
+                snprintf(name, sizeof(name), "Cell %u Balancing", i + 1);
+                snprintf(payload, sizeof(payload),
+                    "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
+                    "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
+                    "\"value_template\":\"{{ 'ON' if value_json.%s else 'OFF' }}\","
+                    "\"payload_on\":\"ON\",\"payload_off\":\"OFF\","
+                    "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
+                    "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}",
+                    name, key, stateTopic, mBase, key);
+                snprintf(topic, sizeof(topic),
+                         "homeassistant/binary_sensor/deye-bridge-daly/%s/config", key);
+                SendIfConnected(topic, payload, true);
+            }
+            for (unsigned int i = 0; i < tempCount; ++i)
+            {
+                char key[32];
+                char name[32];
+                snprintf(key, sizeof(key), "cell_temperature_%u", i + 1);
+                snprintf(name, sizeof(name), "Cell Temperature %u", i + 1);
+                snprintf(payload, sizeof(payload),
+                    "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
+                    "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
+                    "\"value_template\":\"{{ value_json.%s }}\","
+                    "\"unit_of_measurement\":\"\xC2\xB0" "C\",\"device_class\":\"temperature\","
+                    "\"state_class\":\"measurement\","
+                    "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
+                    "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}",
+                    name, key, stateTopic, mBase, key);
+                snprintf(topic, sizeof(topic),
+                         "homeassistant/sensor/deye-bridge-daly/%s/config", key);
+                SendIfConnected(topic, payload, true);
+            }
+
+            if (mDalyDataReady)
+            {
+                for (unsigned int i = cellCount; i < mDalyDiscoveredCells; ++i)
+                {
+                    char key[32];
+                    snprintf(key, sizeof(key), "cell_voltage_%u/config", i + 1);
+                    snprintf(topic, sizeof(topic), "homeassistant/sensor/deye-bridge-daly/%s", key);
+                    SendIfConnected(topic, "", true);
+                    snprintf(key, sizeof(key), "cell_balance_%u/config", i + 1);
+                    snprintf(topic, sizeof(topic), "homeassistant/binary_sensor/deye-bridge-daly/%s", key);
+                    SendIfConnected(topic, "", true);
+                }
+                for (unsigned int i = tempCount; i < mDalyDiscoveredTemps; ++i)
+                {
+                    char key[32];
+                    snprintf(key, sizeof(key), "cell_temperature_%u/config", i + 1);
+                    snprintf(topic, sizeof(topic), "homeassistant/sensor/deye-bridge-daly/%s", key);
+                    SendIfConnected(topic, "", true);
+                }
+                mDalyDiscoveredCells = static_cast<uint8_t>(cellCount);
+                mDalyDiscoveredTemps = static_cast<uint8_t>(tempCount);
+            }
         }
 
-        const unsigned int cellCount = mDalyDataReady
-            ? (mDaly->get.numberOfCells > 48 ? 48 : mDaly->get.numberOfCells)
-            : 0;
-        const unsigned int tempCount = mDalyDataReady
-            ? (mDaly->get.numOfTempSensors > 16 ? 16 : mDaly->get.numOfTempSensors)
-            : 0;
-        for (unsigned int i = 0; i < cellCount; ++i)
+        if (mHeaterConfigured)
         {
-            char key[32];
-            char name[32];
-            snprintf(key, sizeof(key), "cell_voltage_%u", i + 1);
-            snprintf(name, sizeof(name), "Cell %u Voltage", i + 1);
+            char heaterStateTopic[96];
+            char heaterCommandTopic[96];
+            snprintf(heaterStateTopic, sizeof(heaterStateTopic), "%sbms/heater/state", mBase);
+            snprintf(heaterCommandTopic, sizeof(heaterCommandTopic), "%sbms/set/heater", mBase);
             snprintf(payload, sizeof(payload),
-                "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
-                "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
-                "\"value_template\":\"{{ value_json.%s }}\","
-                "\"unit_of_measurement\":\"V\",\"device_class\":\"voltage\","
-                "\"state_class\":\"measurement\","
-                "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
-                "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}",
-                name, key, stateTopic, mBase, key);
-            snprintf(topic, sizeof(topic),
-                     "homeassistant/sensor/deye-bridge-daly/%s/config", key);
-            SendIfConnected(topic, payload, true);
-
-            snprintf(key, sizeof(key), "cell_balance_%u", i + 1);
-            snprintf(name, sizeof(name), "Cell %u Balancing", i + 1);
-            snprintf(payload, sizeof(payload),
-                "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
-                "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
-                "\"value_template\":\"{{ 'ON' if value_json.%s else 'OFF' }}\","
+                "{\"name\":\"Akkuheizung\",\"unique_id\":\"deye-bridge-daly_heater\","
+                "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
+                "\"availability_topic\":\"%sstatus\","
                 "\"payload_on\":\"ON\",\"payload_off\":\"OFF\","
                 "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
                 "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}",
-                name, key, stateTopic, mBase, key);
+                heaterStateTopic, heaterCommandTopic, mBase);
             snprintf(topic, sizeof(topic),
-                     "homeassistant/binary_sensor/deye-bridge-daly/%s/config", key);
+                     "homeassistant/switch/deye-bridge-daly/heater/config");
             SendIfConnected(topic, payload, true);
         }
-        for (unsigned int i = 0; i < tempCount; ++i)
+        else
         {
-            char key[32];
-            char name[32];
-            snprintf(key, sizeof(key), "cell_temperature_%u", i + 1);
-            snprintf(name, sizeof(name), "Cell Temperature %u", i + 1);
-            snprintf(payload, sizeof(payload),
-                "{\"name\":\"%s\",\"unique_id\":\"deye-bridge-daly_%s\","
-                "\"state_topic\":\"%s\",\"availability_topic\":\"%sstatus\","
-                "\"value_template\":\"{{ value_json.%s }}\","
-                "\"unit_of_measurement\":\"\xC2\xB0" "C\",\"device_class\":\"temperature\","
-                "\"state_class\":\"measurement\","
-                "\"device\":{\"identifiers\":[\"deye-bridge-daly\"],"
-                "\"name\":\"Daly BMS\",\"manufacturer\":\"Daly\",\"model\":\"BMS\"}}",
-                name, key, stateTopic, mBase, key);
-            snprintf(topic, sizeof(topic),
-                     "homeassistant/sensor/deye-bridge-daly/%s/config", key);
-            SendIfConnected(topic, payload, true);
-        }
-
-        if (mDalyDataReady)
-        {
-            for (unsigned int i = cellCount; i < mDalyDiscoveredCells; ++i)
-            {
-                char key[32];
-                snprintf(key, sizeof(key), "cell_voltage_%u/config", i + 1);
-                snprintf(topic, sizeof(topic), "homeassistant/sensor/deye-bridge-daly/%s", key);
-                SendIfConnected(topic, "", true);
-                snprintf(key, sizeof(key), "cell_balance_%u/config", i + 1);
-                snprintf(topic, sizeof(topic), "homeassistant/binary_sensor/deye-bridge-daly/%s", key);
-                SendIfConnected(topic, "", true);
-            }
-            for (unsigned int i = tempCount; i < mDalyDiscoveredTemps; ++i)
-            {
-                char key[32];
-                snprintf(key, sizeof(key), "cell_temperature_%u/config", i + 1);
-                snprintf(topic, sizeof(topic), "homeassistant/sensor/deye-bridge-daly/%s", key);
-                SendIfConnected(topic, "", true);
-            }
-            mDalyDiscoveredCells = static_cast<uint8_t>(cellCount);
-            mDalyDiscoveredTemps = static_cast<uint8_t>(tempCount);
+            SendIfConnected("homeassistant/switch/deye-bridge-daly/heater/config", "", true);
         }
     }
 
@@ -1170,8 +1272,99 @@ namespace DeyeBridge
 
     void MqttClient::HandleCommand(char *topic, byte *payload, unsigned int length)
     {
-        // Topic layout: <base>set/<key>
         const size_t baseLen = strlen(mBase);
+        const char *bmsSetPrefix = "bms/set/";
+        if (strncmp(topic, mBase, baseLen) == 0 &&
+            strncmp(topic + baseLen, bmsSetPrefix, strlen(bmsSetPrefix)) == 0)
+        {
+            const char *key = topic + baseLen + strlen(bmsSetPrefix);
+            char payloadText[48];
+            const size_t copyLength = length < sizeof(payloadText) - 1 ? length : sizeof(payloadText) - 1;
+            memcpy(payloadText, payload, copyLength);
+            payloadText[copyLength] = '\0';
+
+            if (strcmp(key, "heater") == 0)
+            {
+                if (!mHeaterConfigured)
+                {
+                    Log::warn("MQTT: heater command received but no heater GPIO is configured");
+                    return;
+                }
+
+                bool enabled;
+                if (strcmp(payloadText, "ON") == 0 || strcmp(payloadText, "on") == 0 ||
+                    strcmp(payloadText, "1") == 0 || strcmp(payloadText, "true") == 0)
+                {
+                    enabled = true;
+                }
+                else if (strcmp(payloadText, "OFF") == 0 || strcmp(payloadText, "off") == 0 ||
+                         strcmp(payloadText, "0") == 0 || strcmp(payloadText, "false") == 0)
+                {
+                    enabled = false;
+                }
+                else
+                {
+                    Log::warn("MQTT: invalid heater command '%s'", payloadText);
+                    return;
+                }
+
+                SetHeaterOutput(enabled);
+                Log::info("MQTT: battery heater set to %s", enabled ? "ON" : "OFF");
+                PublishHeaterState();
+                return;
+            }
+
+            if (!mDalyConfigured || !mDaly)
+            {
+                Log::warn("MQTT: Daly control requested but Daly is not configured");
+                return;
+            }
+
+            const bool on = strcmp(payloadText, "ON") == 0 ||
+                            strcmp(payloadText, "on") == 0 ||
+                            strcmp(payloadText, "1") == 0 ||
+                            strcmp(payloadText, "true") == 0;
+            bool success = false;
+            if (strcmp(key, "charge_fet") == 0)
+            {
+                success = mDaly->setChargeMOS(on);
+                if (success)
+                {
+                    mDaly->get.chargeFetState = on;
+                }
+            }
+            else if (strcmp(key, "discharge_fet") == 0)
+            {
+                success = mDaly->setDischargeMOS(on);
+                if (success)
+                {
+                    mDaly->get.disChargeFetState = on;
+                }
+            }
+            else
+            {
+                Log::warn("MQTT: unknown Daly control key '%s'", key);
+                return;
+            }
+
+            if (!success)
+            {
+                Log::error("MQTT: Daly %s switch command failed", key);
+                return;
+            }
+
+            Log::info("MQTT: Daly %s set to %s", key, on ? "ON" : "OFF");
+            CaptureDalyState();
+            char stateTopic[80];
+            snprintf(stateTopic, sizeof(stateTopic), "%sbms", mBase);
+            if (mDalyDataReady)
+            {
+                SendIfConnected(stateTopic, mDalyPayload, true);
+            }
+            return;
+        }
+
+        // Topic layout: <base>set/<key>
         if (strncmp(topic, mBase, baseLen) != 0 ||
             strncmp(topic + baseLen, "set/", 4) != 0)
         {

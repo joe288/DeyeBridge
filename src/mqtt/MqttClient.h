@@ -59,6 +59,9 @@ namespace DeyeBridge
         void SaveVictronEnergy(bool force);
         static void VictronDataCallback(const VictronDevice *device);
         void ConfigureDaly(const Settings &settings);
+        void ConfigureHeater(const Settings &settings);
+        void SetHeaterOutput(bool enabled);
+        void PublishHeaterState();
         void ProcessDaly();
         void CaptureDalyState();
         void PublishDalyValues();
@@ -114,6 +117,10 @@ namespace DeyeBridge
         bool mVictronEnergyDirty = false;
         bool mDalyConfigured = false;
         bool mDalyDataReady = false;
+        int mHeaterPin = -1;
+        bool mHeaterActiveLow = false;
+        bool mHeaterConfigured = false;
+        bool mHeaterOn = false;
         uint8_t mDalyDiscoveredCells = 0;
         uint8_t mDalyDiscoveredTemps = 0;
 
